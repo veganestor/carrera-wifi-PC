@@ -79,9 +79,10 @@ UsePreviousAppDir=yes
 UsePreviousGroup=yes
 UsePreviousTasks=yes
 
-; Permite instalar en Equipo (requiere elevación) o Solo usuario actual si no hay permisos admin
+; Permite instalar en Equipo (requiere elevación) o Solo usuario actual si no hay permisos admin,
+; y acepta /ALLUSERS o /CURRENTUSER en despliegues silenciosos/automatizados sin diálogo bloqueante.
 PrivilegesRequired=admin
-PrivilegesRequiredOverridesAllowed=dialog
+PrivilegesRequiredOverridesAllowed=commandline dialog
 
 ; Apariencia, ícono propio e información en español
 SetupIconFile=..\icons\carrera_wifi_pc.ico

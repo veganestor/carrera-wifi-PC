@@ -27,13 +27,15 @@ jobs:
   build-windows-installer:
     name: Windows x64 (JDK 21 + jpackage + Inno Setup 6)
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
 
     steps:
       - name: Checkout del repositorio
+        timeout-minutes: 5
         uses: actions/checkout@v4
 
       - name: Configurar JDK 21 (Temurin x64 con jpackage)
+        timeout-minutes: 5
         uses: actions/setup-java@v4
         with:
           distribution: "temurin"
@@ -41,12 +43,14 @@ jobs:
           architecture: "x64"
 
       - name: Configurar Gradle
+        timeout-minutes: 5
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "9.3.1"
 
       - name: Resolver metadatos editables de versión y editor
         id: meta
+        timeout-minutes: 2
         shell: pwsh
         run: |
           $version = "${{ github.event.inputs.app_version }}"
@@ -61,6 +65,7 @@ jobs:
           Write-Host "Versión: $version | Editor: $publisher"
 
       - name: Asegurar Inno Setup 6 (ISCC.exe) disponible en Windows
+        timeout-minutes: 5
         shell: pwsh
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
@@ -73,6 +78,7 @@ jobs:
           Write-Host "[OK] ISCC.exe listo: $iscc"
 
       - name: Compilar Release, ejecutar pruebas, jpackage e Inno Setup 6
+        timeout-minutes: 12
         shell: pwsh
         run: |
           .\pc-edition\packaging\windows\build-windows-installer.ps1 `
@@ -81,21 +87,62 @@ jobs:
             -AppCopyright "${{ steps.meta.outputs.app_copyright }}"
 
       - name: Validación automatizada de instalación limpia, arranque, actualización y desinstalación
+        timeout-minutes: 5
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $version = "${{ steps.meta.outputs.app_version }}"
           $installer = (Resolve-Path "pc-edition\build\windows-installer\CarreraWiFiPC-$version-Setup-x64.exe").Path
+          $logDir = (Resolve-Path "pc-edition\build\windows-release-logs").Path
           $installDir = Join-Path $env:TEMP "CarreraWiFiPC_CI_Install"
           $saveDir = Join-Path $env:APPDATA "CarreraWiFiPC"
-          $ciLog = "pc-edition\build\windows-release-logs\05_windows_install_upgrade_uninstall_verify.log"
+          $ciLog = Join-Path $logDir "05_windows_install_upgrade_uninstall_verify.log"
+          $installLog = Join-Path $logDir "05a_inno_clean_install.log"
+          $upgradeLog = Join-Path $logDir "05b_inno_upgrade_install.log"
+          $uninstallLog = Join-Path $logDir "05c_inno_uninstall.log"
+
+          function Invoke-TimedProcess {
+            param(
+              [Parameter(Mandatory = $true)][string]$FilePath,
+              [Parameter(Mandatory = $true)][string[]]$ArgumentList,
+              [string]$WorkingDirectory = "",
+              [int]$TimeoutSeconds = 120,
+              [string]$Description = "Proceso",
+              [string]$DiagnosticLog = ""
+            )
+            $startParams = @{
+              FilePath     = $FilePath
+              ArgumentList = $ArgumentList
+              PassThru     = $true
+            }
+            if ($WorkingDirectory) {
+              $startParams.WorkingDirectory = $WorkingDirectory
+            }
+            $proc = Start-Process @startParams
+            if (-not $proc.WaitForExit($TimeoutSeconds * 1000)) {
+              try { $proc.Kill($true) } catch { try { $proc.Kill() } catch {} }
+              $proc.WaitForExit(5000) | Out-Null
+              if ($DiagnosticLog -and (Test-Path $DiagnosticLog)) {
+                Write-Host "--- Ultimas lineas de $DiagnosticLog ---"
+                Get-Content $DiagnosticLog -Tail 40 -ErrorAction SilentlyContinue
+              }
+              throw "$Description excedio el tiempo limite de $TimeoutSeconds segundos (PID=$($proc.Id))."
+            }
+            $proc.WaitForExit()
+            return $proc.ExitCode
+          }
 
           if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir }
           if (Test-Path $saveDir) { Remove-Item -Recurse -Force $saveDir }
 
           "=== 1. INSTALACIÓN LIMPIA SILENCIOSA ===" | Tee-Object -FilePath $ciLog
-          $p1 = Start-Process -FilePath $installer -ArgumentList "/VERYSILENT", "/NORESTART", "/DIR=$installDir" -Wait -PassThru
-          if ($p1.ExitCode -ne 0) { throw "Instalación limpia falló (exit=$($p1.ExitCode))" }
+          $exit1 = Invoke-TimedProcess `
+            -FilePath $installer `
+            -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/ALLUSERS", "/DIR=$installDir", "/LOG=$installLog") `
+            -TimeoutSeconds 120 `
+            -Description "Instalación limpia silenciosa" `
+            -DiagnosticLog $installLog
+          if ($exit1 -ne 0) { throw "Instalación limpia falló (exit=$exit1)" }
 
           $installedExe = Join-Path $installDir "CarreraWiFiPC.exe"
           if (-not (Test-Path $installedExe)) { throw "Falta CarreraWiFiPC.exe tras la instalación en $installDir" }
@@ -103,8 +150,13 @@ jobs:
 
           "=== 2. ARRANQUE REAL DE VERIFICACIÓN DESDE CARPETA INSTALADA ===" | Tee-Object -FilePath $ciLog -Append
           $report1 = Join-Path $env:TEMP "verify_installed_1.txt"
-          $p2 = Start-Process -FilePath $installedExe -ArgumentList "--verify-install", "--verify-report=$report1" -WorkingDirectory $env:TEMP -Wait -PassThru
-          if ($p2.ExitCode -ne 0) { throw "Arranque de verificación instalado falló (exit=$($p2.ExitCode))" }
+          $exit2 = Invoke-TimedProcess `
+            -FilePath $installedExe `
+            -ArgumentList @("--verify-install", "--verify-report=$report1") `
+            -WorkingDirectory $env:TEMP `
+            -TimeoutSeconds 60 `
+            -Description "Arranque de verificación instalado"
+          if ($exit2 -ne 0) { throw "Arranque de verificación instalado falló (exit=$exit2)" }
           Get-Content $report1 -Encoding UTF8 | Tee-Object -FilePath $ciLog -Append
 
           if (-not (Test-Path (Join-Path $saveDir "version_meta.json"))) {
@@ -115,8 +167,13 @@ jobs:
           $sentinelSave = '{"schemaVersion":1,"bestScore":9876,"coins":4321,"totalCoinsCollected":5000}'
           Set-Content -Path (Join-Path $saveDir "save.json") -Value $sentinelSave -Encoding UTF8
 
-          $p3 = Start-Process -FilePath $installer -ArgumentList "/VERYSILENT", "/NORESTART", "/DIR=$installDir" -Wait -PassThru
-          if ($p3.ExitCode -ne 0) { throw "Reinstalación/actualización falló (exit=$($p3.ExitCode))" }
+          $exit3 = Invoke-TimedProcess `
+            -FilePath $installer `
+            -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/ALLUSERS", "/DIR=$installDir", "/LOG=$upgradeLog") `
+            -TimeoutSeconds 120 `
+            -Description "Actualización silenciosa" `
+            -DiagnosticLog $upgradeLog
+          if ($exit3 -ne 0) { throw "Reinstalación/actualización falló (exit=$exit3)" }
 
           $savedAfterUpgrade = Get-Content (Join-Path $saveDir "save.json") -Raw -Encoding UTF8
           if (-not ($savedAfterUpgrade -match "9876" -and $savedAfterUpgrade -match "4321")) {
@@ -127,25 +184,41 @@ jobs:
           "=== 4. DESINSTALACIÓN SILENCIOSA Y VERIFICACIÓN DE CONSERVACIÓN DE PARTIDAS ===" | Tee-Object -FilePath $ciLog -Append
           $uninstaller = Join-Path $installDir "unins000.exe"
           if (-not (Test-Path $uninstaller)) { throw "No se encontró el desinstalador unins000.exe" }
-          $p4 = Start-Process -FilePath $uninstaller -ArgumentList "/VERYSILENT", "/NORESTART" -Wait -PassThru
-          if ($p4.ExitCode -ne 0) { throw "Desinstalación falló (exit=$($p4.ExitCode))" }
+          $exit4 = Invoke-TimedProcess `
+            -FilePath $uninstaller `
+            -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=$uninstallLog") `
+            -TimeoutSeconds 120 `
+            -Description "Desinstalación silenciosa" `
+            -DiagnosticLog $uninstallLog
+          if ($exit4 -ne 0) { throw "Desinstalación falló (exit=$exit4)" }
 
-          Start-Sleep -Seconds 2
-          if (Test-Path $installedExe) { throw "CarreraWiFiPC.exe permaneció tras la desinstalación." }
+          $waitSec = 0
+          while ((Test-Path $installedExe) -and ($waitSec -lt 15)) {
+            Start-Sleep -Seconds 1
+            $waitSec++
+          }
+          if (Test-Path $installedExe) { throw "CarreraWiFiPC.exe permaneció tras la desinstalación (${waitSec}s)." }
           if (-not (Test-Path (Join-Path $saveDir "save.json"))) {
             throw "ERROR CRÍTICO: La desinstalación eliminó save.json sin permiso del usuario."
+          }
+          $savedAfterUninstall = Get-Content (Join-Path $saveDir "save.json") -Raw -Encoding UTF8
+          if (-not ($savedAfterUninstall -match "9876" -and $savedAfterUninstall -match "4321")) {
+            throw "ERROR CRÍTICO: save.json resultó alterado tras la desinstalación."
           }
           "OK: Programa desinstalado limpiamente y partidas guardadas preservadas en $saveDir." | Tee-Object -FilePath $ciLog -Append
 
       - name: Subir artefactos Windows (.exe, portable .zip, SHA256 y logs)
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         if: always()
         with:
           name: CarreraWiFiPC-Windows-x64-v${{ steps.meta.outputs.app_version }}
+          if-no-files-found: warn
           path: |
             pc-edition/build/windows-installer/*.exe
             pc-edition/build/windows-installer/*.zip
             pc-edition/build/windows-installer/SHA256SUMS.txt
             pc-edition/build/windows-release-logs/*.log
             pc-edition/build/windows-release-logs/*.txt
+            pc-edition/build/reports/tests/test/**
           retention-days: 30

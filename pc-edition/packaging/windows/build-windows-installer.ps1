@@ -55,7 +55,7 @@ if (Test-Path $PropsFile) {
 if (-not $AppVersion) { $AppVersion = if ($Props.ContainsKey("pcAppVersion")) { $Props["pcAppVersion"] } else { "1.0.0" } }
 if (-not $AppPublisher) { $AppPublisher = if ($Props.ContainsKey("pcAppPublisher")) { $Props["pcAppPublisher"] } else { "Nestor Vega" } }
 if (-not $AppCopyright) { $AppCopyright = if ($Props.ContainsKey("pcAppCopyright")) { $Props["pcAppCopyright"] } else { "Copyright (c) 2026 Nestor Vega - Carrera WiFi" } }
-$AppCommercialName = if ($Props.ContainsKey("pcAppCommercialName")) { $Props["pcAppCommercialName"] } else { "Carrera WiFi – Edición PC" }
+$AppCommercialName = if ($Props.ContainsKey("pcAppCommercialName")) { $Props["pcAppCommercialName"] } else { "Carrera WiFi $([char]0x2013) Edici$([char]0x00F3)n PC" }
 $AppExecutableName = if ($Props.ContainsKey("pcAppExecutableName")) { $Props["pcAppExecutableName"] } else { "CarreraWiFiPC" }
 $AppUpgradeUuid = if ($Props.ContainsKey("pcAppUpgradeUuid")) { $Props["pcAppUpgradeUuid"] } else { "8E4B7C2A-9D31-4F62-B5C8-2D4E9A7F1034" }
 
@@ -89,20 +89,46 @@ $GradleArgsBase = @(
     "-PpcAppVersion=$AppVersion",
     "-PpcAppPublisher=$AppPublisher",
     "-PpcAppCopyright=$AppCopyright",
+    "--no-daemon",
     "--console=plain"
 )
 
-# 3. Pruebas y verificacion de metadatos
-if (-not $SkipTests) {
-    Write-Host "`n[1/4] Ejecutando pruebas automatizadas y verificacion de metadatos..." -ForegroundColor Yellow
-    & $GradleRunner @GradleArgsBase test verifyPackagingMetadata | Tee-Object -FilePath (Join-Path $LogDir "01_tests_and_metadata.log")
-    if ($LASTEXITCODE -ne 0) { throw "Las pruebas o la verificacion de metadatos fallaron (exit=$LASTEXITCODE)." }
+function Invoke-TimedProcess {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string[]]$ArgumentList,
+        [string]$WorkingDirectory = "",
+        [int]$TimeoutSeconds = 60,
+        [string]$Description = "Proceso"
+    )
+    $startParams = @{
+        FilePath     = $FilePath
+        ArgumentList = $ArgumentList
+        PassThru     = $true
+    }
+    if ($WorkingDirectory) {
+        $startParams.WorkingDirectory = $WorkingDirectory
+    }
+    $proc = Start-Process @startParams
+    if (-not $proc.WaitForExit($TimeoutSeconds * 1000)) {
+        try { $proc.Kill($true) } catch { try { $proc.Kill() } catch {} }
+        $proc.WaitForExit(5000) | Out-Null
+        throw "$Description excedio el tiempo limite de $TimeoutSeconds segundos (PID=$($proc.Id))."
+    }
+    $proc.WaitForExit()
+    return $proc.ExitCode
 }
 
-# 4. Compilar imagen autonoma Release con jpackage (JDK 21 incluido)
-Write-Host "`n[2/4] Generando imagen autonoma Windows x64 (jpackage + runtime JDK 21)..." -ForegroundColor Yellow
-& $GradleRunner @GradleArgsBase createDistributable | Tee-Object -FilePath (Join-Path $LogDir "02_create_distributable.log")
-if ($LASTEXITCODE -ne 0) { throw "createDistributable fallo (exit=$LASTEXITCODE)." }
+# 3. Pruebas, verificacion de metadatos e imagen autonoma jpackage (JDK 21) en una sola ejecucion sin daemon
+if (-not $SkipTests) {
+    Write-Host "`n[1/3] Ejecutando pruebas automatizadas, verificacion de metadatos e imagen autonoma jpackage (JDK 21)..." -ForegroundColor Yellow
+    & $GradleRunner @GradleArgsBase test verifyPackagingMetadata createDistributable | Tee-Object -FilePath (Join-Path $LogDir "01_gradle_tests_and_distributable.log")
+    if ($LASTEXITCODE -ne 0) { throw "Las pruebas, la verificacion de metadatos o createDistributable fallaron (exit=$LASTEXITCODE)." }
+} else {
+    Write-Host "`n[1/3] Generando imagen autonoma Windows x64 (jpackage + runtime JDK 21)..." -ForegroundColor Yellow
+    & $GradleRunner @GradleArgsBase createDistributable | Tee-Object -FilePath (Join-Path $LogDir "01_gradle_distributable.log")
+    if ($LASTEXITCODE -ne 0) { throw "createDistributable fallo (exit=$LASTEXITCODE)." }
+}
 
 $AppImageDir = Join-Path $PcEditionDir "build\compose\binaries\main\app\$AppExecutableName"
 $AppExe = Join-Path $AppImageDir "$AppExecutableName.exe"
@@ -111,27 +137,32 @@ if (-not (Test-Path $AppExe)) {
 }
 Write-Host "[OK] Ejecutable nativo generado: $AppExe"
 
-# 5. Verificacion automatizada de arranque y recursos empaquetados (sin Gradle)
-Write-Host "`n[3/4] Verificando arranque autonomo y carga de recursos desde el ejecutable..." -ForegroundColor Yellow
+# 4. Verificacion automatizada de arranque y recursos empaquetados (sin Gradle, con timeout)
+Write-Host "`n[2/3] Verificando arranque autonomo y carga de recursos desde el ejecutable..." -ForegroundColor Yellow
 $VerifyReport = Join-Path $LogDir "03_verify_install_report.txt"
 if (Test-Path $VerifyReport) { Remove-Item $VerifyReport -Force }
-$Proc = Start-Process -FilePath $AppExe -ArgumentList "--verify-install", "--verify-report=$VerifyReport" -WorkingDirectory $env:TEMP -Wait -PassThru
-if ($Proc.ExitCode -ne 0) {
-    throw "La verificacion autonoma --verify-install fallo con codigo $($Proc.ExitCode)."
+$VerifyExit = Invoke-TimedProcess `
+    -FilePath $AppExe `
+    -ArgumentList @("--verify-install", "--verify-report=$VerifyReport") `
+    -WorkingDirectory $env:TEMP `
+    -TimeoutSeconds 60 `
+    -Description "Verificacion autonoma --verify-install"
+if ($VerifyExit -ne 0) {
+    throw "La verificacion autonoma --verify-install fallo con codigo $VerifyExit."
 }
 if (-not (Test-Path $VerifyReport)) {
     throw "El ejecutable no escribio el informe de verificacion en $VerifyReport."
 }
 Get-Content $VerifyReport -Encoding UTF8 | Write-Host
 
-# 6. Crear paquete portable ZIP
+# 5. Crear paquete portable ZIP
 $PortableZip = Join-Path $OutputDir "$AppExecutableName-$AppVersion-Portable-x64.zip"
 if (Test-Path $PortableZip) { Remove-Item $PortableZip -Force }
 Compress-Archive -Path "$AppImageDir\*" -DestinationPath $PortableZip -CompressionLevel Optimal
 Write-Host "[OK] Paquete portable generado: $PortableZip"
 
-# 7. Compilar instalador nativo .exe con Inno Setup 6 (ISCC.exe)
-Write-Host "`n[4/4] Compilando instalador Windows .exe con Inno Setup 6..." -ForegroundColor Yellow
+# 6. Compilar instalador nativo .exe con Inno Setup 6 (ISCC.exe)
+Write-Host "`n[3/3] Compilando instalador Windows .exe con Inno Setup 6..." -ForegroundColor Yellow
 $IsccCandidates = @(
     (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
     "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
