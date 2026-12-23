@@ -1,0 +1,151 @@
+name: Carrera WiFi PC - Compilacion e Instalador Windows x64
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_version:
+        description: "Versión comercial del instalador (ej. 1.0.0 o 1.1.0)"
+        required: false
+        default: "1.0.0"
+      app_publisher:
+        description: "Editor / Publicador (editable)"
+        required: false
+        default: "Nestor Vega"
+      app_copyright:
+        description: "Texto de Copyright (editable)"
+        required: false
+        default: "Copyright (c) 2026 Nestor Vega - Carrera WiFi"
+  push:
+    paths:
+      - "pc-edition/**"
+      - ".github/workflows/pc-windows-release.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-installer:
+    name: Windows x64 (JDK 21 + jpackage + Inno Setup 6)
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar JDK 21 (Temurin x64 con jpackage)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+          architecture: "x64"
+
+      - name: Configurar Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
+
+      - name: Resolver metadatos editables de versión y editor
+        id: meta
+        shell: pwsh
+        run: |
+          $version = "${{ github.event.inputs.app_version }}"
+          if ([string]::IsNullOrWhiteSpace($version)) { $version = "1.0.0" }
+          $publisher = "${{ github.event.inputs.app_publisher }}"
+          if ([string]::IsNullOrWhiteSpace($publisher)) { $publisher = "Nestor Vega" }
+          $copyright = "${{ github.event.inputs.app_copyright }}"
+          if ([string]::IsNullOrWhiteSpace($copyright)) { $copyright = "Copyright (c) 2026 Nestor Vega - Carrera WiFi" }
+          "app_version=$version" >> $env:GITHUB_OUTPUT
+          "app_publisher=$publisher" >> $env:GITHUB_OUTPUT
+          "app_copyright=$copyright" >> $env:GITHUB_OUTPUT
+          Write-Host "Versión: $version | Editor: $publisher"
+
+      - name: Asegurar Inno Setup 6 (ISCC.exe) disponible en Windows
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "No se pudo encontrar ISCC.exe tras verificar/instalar Inno Setup 6."
+          }
+          Write-Host "[OK] ISCC.exe listo: $iscc"
+
+      - name: Compilar Release, ejecutar pruebas, jpackage e Inno Setup 6
+        shell: pwsh
+        run: |
+          .\pc-edition\packaging\windows\build-windows-installer.ps1 `
+            -AppVersion "${{ steps.meta.outputs.app_version }}" `
+            -AppPublisher "${{ steps.meta.outputs.app_publisher }}" `
+            -AppCopyright "${{ steps.meta.outputs.app_copyright }}"
+
+      - name: Validación automatizada de instalación limpia, arranque, actualización y desinstalación
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "${{ steps.meta.outputs.app_version }}"
+          $installer = (Resolve-Path "pc-edition\build\windows-installer\CarreraWiFiPC-$version-Setup-x64.exe").Path
+          $installDir = Join-Path $env:TEMP "CarreraWiFiPC_CI_Install"
+          $saveDir = Join-Path $env:APPDATA "CarreraWiFiPC"
+          $ciLog = "pc-edition\build\windows-release-logs\05_windows_install_upgrade_uninstall_verify.log"
+
+          if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir }
+          if (Test-Path $saveDir) { Remove-Item -Recurse -Force $saveDir }
+
+          "=== 1. INSTALACIÓN LIMPIA SILENCIOSA ===" | Tee-Object -FilePath $ciLog
+          $p1 = Start-Process -FilePath $installer -ArgumentList "/VERYSILENT", "/NORESTART", "/DIR=$installDir" -Wait -PassThru
+          if ($p1.ExitCode -ne 0) { throw "Instalación limpia falló (exit=$($p1.ExitCode))" }
+
+          $installedExe = Join-Path $installDir "CarreraWiFiPC.exe"
+          if (-not (Test-Path $installedExe)) { throw "Falta CarreraWiFiPC.exe tras la instalación en $installDir" }
+          "OK: Ejecutable instalado en $installedExe" | Tee-Object -FilePath $ciLog -Append
+
+          "=== 2. ARRANQUE REAL DE VERIFICACIÓN DESDE CARPETA INSTALADA ===" | Tee-Object -FilePath $ciLog -Append
+          $report1 = Join-Path $env:TEMP "verify_installed_1.txt"
+          $p2 = Start-Process -FilePath $installedExe -ArgumentList "--verify-install", "--verify-report=$report1" -WorkingDirectory $env:TEMP -Wait -PassThru
+          if ($p2.ExitCode -ne 0) { throw "Arranque de verificación instalado falló (exit=$($p2.ExitCode))" }
+          Get-Content $report1 -Encoding UTF8 | Tee-Object -FilePath $ciLog -Append
+
+          if (-not (Test-Path (Join-Path $saveDir "version_meta.json"))) {
+            throw "No se creó version_meta.json en $saveDir"
+          }
+
+          "=== 3. SIMULACIÓN DE PROGRESO GUARDADO + ACTUALIZACIÓN SILENCIOSA ===" | Tee-Object -FilePath $ciLog -Append
+          $sentinelSave = '{"schemaVersion":1,"bestScore":9876,"coins":4321,"totalCoinsCollected":5000}'
+          Set-Content -Path (Join-Path $saveDir "save.json") -Value $sentinelSave -Encoding UTF8
+
+          $p3 = Start-Process -FilePath $installer -ArgumentList "/VERYSILENT", "/NORESTART", "/DIR=$installDir" -Wait -PassThru
+          if ($p3.ExitCode -ne 0) { throw "Reinstalación/actualización falló (exit=$($p3.ExitCode))" }
+
+          $savedAfterUpgrade = Get-Content (Join-Path $saveDir "save.json") -Raw -Encoding UTF8
+          if (-not ($savedAfterUpgrade -match "9876" -and $savedAfterUpgrade -match "4321")) {
+            throw "ERROR CRÍTICO: Los datos de usuario no se conservaron tras la actualización."
+          }
+          "OK: Progreso en %APPDATA%\CarreraWiFiPC\ conservado íntegramente tras actualización." | Tee-Object -FilePath $ciLog -Append
+
+          "=== 4. DESINSTALACIÓN SILENCIOSA Y VERIFICACIÓN DE CONSERVACIÓN DE PARTIDAS ===" | Tee-Object -FilePath $ciLog -Append
+          $uninstaller = Join-Path $installDir "unins000.exe"
+          if (-not (Test-Path $uninstaller)) { throw "No se encontró el desinstalador unins000.exe" }
+          $p4 = Start-Process -FilePath $uninstaller -ArgumentList "/VERYSILENT", "/NORESTART" -Wait -PassThru
+          if ($p4.ExitCode -ne 0) { throw "Desinstalación falló (exit=$($p4.ExitCode))" }
+
+          Start-Sleep -Seconds 2
+          if (Test-Path $installedExe) { throw "CarreraWiFiPC.exe permaneció tras la desinstalación." }
+          if (-not (Test-Path (Join-Path $saveDir "save.json"))) {
+            throw "ERROR CRÍTICO: La desinstalación eliminó save.json sin permiso del usuario."
+          }
+          "OK: Programa desinstalado limpiamente y partidas guardadas preservadas en $saveDir." | Tee-Object -FilePath $ciLog -Append
+
+      - name: Subir artefactos Windows (.exe, portable .zip, SHA256 y logs)
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: CarreraWiFiPC-Windows-x64-v${{ steps.meta.outputs.app_version }}
+          path: |
+            pc-edition/build/windows-installer/*.exe
+            pc-edition/build/windows-installer/*.zip
+            pc-edition/build/windows-installer/SHA256SUMS.txt
+            pc-edition/build/windows-release-logs/*.log
+            pc-edition/build/windows-release-logs/*.txt
+          retention-days: 30

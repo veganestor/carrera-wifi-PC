@@ -1,0 +1,17 @@
+CARRERA WIFI – EDICIÓN PC (v1.0.0)
+==================================
+
+Bienvenido al instalador oficial de Carrera WiFi – Edición PC para Windows 10 y Windows 11 (64 bits).
+
+CARACTERÍSTICAS DE ESTA INSTALACIÓN:
+- 100% sin conexión (offline): incluye el motor gráfico 16:9, el audio, todos los recursos y el runtime Java 21 necesario. No necesitás instalar Java ni Gradle aparte.
+- Compatible con teclado remapeable y joystick opcional.
+- Compatible con resoluciones 1920x1080 y 1366x768, modo ventana y pantalla completa.
+
+TUS PARTIDAS GUARDADAS Y ACTUALIZACIONES:
+- Tu progreso (monedas, récords, personajes, trajes, accesorios, vehículos, campañas, logros, estadísticas y configuración) se guarda fuera de la carpeta de instalación, en:
+  %APPDATA%\CarreraWiFiPC\
+- Cuando instales futuras actualizaciones (por ejemplo 1.1.0 o posteriores), tus datos guardados se conservarán automáticamente mediante migración segura con respaldo previo.
+
+AVISO SOBRE FIRMA DIGITAL:
+- Esta versión de distribución se entrega sin certificado comercial de firma digital (unsigned). Windows SmartScreen puede mostrar una advertencia estándar al ejecutar el instalador por primera vez. Para continuar, seleccioná "Más información" y luego "Ejecutar de todas formas".
